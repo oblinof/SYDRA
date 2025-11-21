@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SYDRA</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/regl/2.1.0/regl.min.js"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Fira+Mono:wght@400;500;700&display=swap');
+        body, html { margin: 0; padding: 0; height: 100%; overflow: hidden; background-color: #000; }
+        .font-mono { font-family: 'Fira Mono', monospace; }
+        
+        /* Canvas Fullscreen */
+        #canvas-container {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 0;
+        }
+        #visual-canvas { width: 100%; height: 100%; display: block; }
+
+        /* Editor Overlay Translucido */
+        .glass-panel {
+            background: rgba(10, 10, 10, 0.4);
+            backdrop-filter: blur(8px);
+            -webkit-backdrop-filter: blur(8px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 4px 30px rgba(0, 0, 0, 0.5);
+        }
+
+        textarea {
+            background: transparent;
+            border: none;
+            outline: none;
+            resize: none;
+            color: rgba(255, 255, 255, 0.9);
+            text-shadow: 0 1px 2px rgba(0,0,0,0.8);
+        }
+        textarea::placeholder {
+            color: rgba(255, 255, 255, 0.4);
+            font-style: italic;
+        }
+        
+        /* Scrollbar invisible pero funcional */
+        textarea::-webkit-scrollbar { width: 4px; }
+        textarea::-webkit-scrollbar-track { background: transparent; }
+        textarea::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 2px; }
+    </style>
+</head>
+<body class="text-white font-mono selection:bg-red-500 selection:text-white">
+
+    <!-- Canvas de Fondo -->
+    <div id="canvas-container">
+        <canvas id="visual-canvas"></canvas>
+    </div>
+
+    <!-- UI Overlay Minimalista -->
+    <div class="fixed bottom-6 left-0 right-0 flex justify-center z-10 px-4">
+        <div class="glass-panel rounded-xl p-4 w-full max-w-2xl flex flex-col transition-all duration-500 hover:bg-opacity-60 group">
+            
+            <div class="flex justify-between items-end mb-2 border-b border-white/10 pb-2">
+                <h1 class="text-xl font-bold tracking-widest text-transparent bg-clip-text bg-gradient-to-r from-white to-gray-400 group-hover:from-red-500 group-hover:to-orange-400 transition-all">SYDRA</h1>
+                <div class="flex gap-1">
+                    <div class="w-2 h-2 rounded-full bg-red-500 animate-pulse"></div>
+                    <div class="w-2 h-2 rounded-full bg-orange-400 animate-pulse delay-75"></div>
+                    <div class="w-2 h-2 rounded-full bg-blue-500 animate-pulse delay-150"></div>
+                </div>
+            </div>
+
+            <textarea id="poem-input"
+                class="w-full h-24 text-base md:text-lg leading-relaxed font-light"
+                placeholder="write your poesydra"></textarea>
+        </div>
+    </div>
+
+    <script>
+        document.addEventListener('DOMContentLoaded', () => {
+            const canvas = document.getElementById('visual-canvas');
+            
+            // Ajustar canvas al tamaño real de la ventana
+            function resizeCanvas() {
+                canvas.width = window.innerWidth;
+                canvas.height = window.innerHeight;
+            }
+            window.addEventListener('resize', resizeCanvas);
+            resizeCanvas();
+
+            const regl = createREGL(canvas);
+            const poemInput = document.getElementById('poem-input');
+
+            let currentDrawCommand = () => {};
+            let mouse = [0.5, 0.5];
+            
+            window.addEventListener('mousemove', (e) => {
+                mouse = [e.clientX / window.innerWidth, 1.0 - (e.clientY / window.innerHeight)];
+            });
+
+            let lastKeyTime = Date.now();
+            let keyIntervals = [];
+            let oldText = poemInput.value;
+            let insertionCount = 0;
+            let deletionCount = 0;
+            let pastSeeds = Array(8).fill(0.0);
+            let rebuildTime = 0.0;
+
+            // --- Funciones de Análisis Auxiliares ---
+            function syllableCount(word) {
+                word = word.toLowerCase();
+                if (word.length <= 3) return 1;
+                word = word.replace(/(?:[^laeiouy]es|ed|[^laeiouy]e$)/g, '');
+                word = word.replace(/^y/, '');
+                return (word.match(/[aeiouy]{1,2}/g) || []).length;
+            }
+
+            function isRhyme(w1, w2) {
+                return w1.slice(-3) === w2.slice(-3);
+            }
+
+            function isAlliteration(w1, w2) {
+                return w1[0].toLowerCase() === w2[0].toLowerCase();
+            }
+
+            // Nueva función para abstracción poética: detección de metáforas simples (palabras abstractas + concretas)
+            function detectMetaphorDensity(words) {
+                let metaphorCount = 0;
+                for (let i = 1; i < words.length; i++) {
+                    if (abstractWords.includes(words[i-1]) && natureWords.includes(words[i]) || natureWords.includes(words[i-1]) && abstractWords.includes(words[i])) {
+                        metaphorCount++;
+                    }
+                }
+                return metaphorCount / Math.max(1, words.length - 1);
+            }
+
+            // Nueva función para pairing letras-números: si palabra tiene letra + número, genera capa extra
+            function letterNumberPairing(word) {
+                const match = word.match(/([a-zA-Z])(\d+)/);
+                if (match) {
+                    const letterCode = match[1].toLowerCase().charCodeAt(0) - 97; // a=0, z=25
+                    const num = parseFloat(match[2]);
+                    return (letterCode / 25.0) * num;
+                }
+                return 1.0;
+            }
+
+            // Nueva función para hue dinámico basado en vocales (abstracción poética: vocales como primarios/complementarios)
+            function computeHueFromVowels(words) {
+                const vowelMap = {a: 0.0, e: 0.166, i: 0.333, o: 0.5, u: 0.666, y: 0.833}; // Grados normalizados: rojo, naranja, amarillo, verde, azul, morado
+                let hueSum = 0.0;
+                let vowelCount = 0;
+                words.forEach(w => {
+                    for (let char of w.toLowerCase()) {
+                        if ('aeiouy'.includes(char)) {
+                            hueSum += vowelMap[char];
+                            vowelCount++;
+                        }
+                    }
+                });
+                return vowelCount > 0 ? hueSum / vowelCount : 0.0;
+            }
+
+            // --- Biblioteca Ampliada de Módulos Visuales (GLSL) con Mejoras Dramáticas, Estética Sabotage.kim y Profundización en Colores/Glitch ---
+            const visualModules = [
+                // Módulos originales
+                { name: 'osc', code: `st.x += sin(st.y * p1 + time) * p2;` },
+                { name: 'kaleid', code: `st = abs(st - 0.5); st = fract(st * floor(p1));` },
+                { name: 'rotate', code: `float a = time * p1 * 0.1 + seed * 6.28; mat2 r = mat2(cos(a), -sin(a), sin(a), cos(a)); st -= 0.5; st *= r; st += 0.5;` },
+                { name: 'pixelate', code: `st = floor(st * p1) / p1;` },
+                { name: 'noise_distort', code: `st += vec2(noise(st * p1 + time), noise(st * p1 - time)) * p2;` },
+                { name: 'vortex', code: `float l = length(st - 0.5); float a = atan(st.y - 0.5, st.x - 0.5); st = vec2(0.5) + vec2(cos(a + l * p1), sin(a + l * p1)) * l;` },
+                { name: 'repeat', code: `st = fract(st * floor(p1));` },
+                { name: 'colorize', code: `color += hsl2rgb(vec3(baseHue + noise(st * p1), 0.7 + metaphorDensity * 0.3, 0.5 + dataBendAmp * 0.2)) * p2;` },
+                { name: 'rings', code: `color.r += sin(length(st - 0.5) * p1) * p2;`},
+                { name: 'lines', code: `color.g += sin(st.x * p1 + st.y * p2) * 0.5;`},
+
+                // Randomness aumentada
+                { name: 'perlin_distort', code: `st += vec2(perlinNoise(st * p1 + vec2(time * sentiment, 0.0)), perlinNoise(st * p1 + vec2(0.0, time * sentiment))) * p2 * randomnessAmp;` },
+                { name: 'fbm_texture', code: `float fbmVal = fbm(st * p1 + time * entropyAmp); color += hsl2rgb(vec3(baseHue + fbmVal, 0.8, 0.5)) * p2;` },
+                { name: 'voronoi_pattern', code: `vec2 vor = voronoi(st * p1, time * p2 * rhymeDensity); color.b += vor.x * 0.5; st += vor.y * 0.1 * randomnessAmp;` },
+                { name: 'curl_distort', code: `st += curlNoise(st * p1 + time * sentiment) * p2 * entropyAmp;` },
+
+                // Glitch layers profundizadas con data bending (simulación de corrupción de datos, shifts binarios, moshing)
+                { name: 'scanline_glitch', code: `color += vec3(sin(st.y * p1 + time) * p2 * glitchAmp) * step(0.5, noise(st + time));` },
+                { name: 'databend_shift', code: `st.x += floor(noise(vec2(st.y, time)) * p1) * p2 * glitchAmp; st = fract(st);` },
+                { name: 'pixel_sort', code: `float thresh = noise(st + seed) * p2; if (length(color) > thresh) { st.xy = st.yx + glitchAmp * sin(time); } color *= (1.0 - glitchAmp * 0.5);` },
+                { name: 'compression_artifacts', code: `st = floor(st * 8.0) / 8.0 + noise(st + time) * 0.01 * p2 * glitchAmp;` },
+                { name: 'rgb_split', code: `vec2 offset = vec2(noise(st + time) * 0.02 * dataBendAmp, 0.0); color.r += noise(st + offset) * p2; color.g += noise(st) * p2; color.b += noise(st - offset) * p2;` },
+                { name: 'data_mosh', code: `st += vec2(fract(sin(dot(st, vec2(12.9898,78.233))*seed)*43758.5453) * dataBendAmp * p1, 0.0); color = mix(color, color.brg, sin(time * p2) * glitchAmp);` },
+                { name: 'bit_crush', code: `color = floor(color * p1 + noise(st * time) * dataBendAmp) / p1;` },
+
+                // Image infection & grains
+                { name: 'color_bleed', code: `color.r = mix(color.r, color.g, noise(st * p1 + time) * p2 * infectionRate); color.g = mix(color.g, color.b, noise(st * p1 - time) * p2 * infectionRate);` },
+                { name: 'texture_morph', code: `st = mix(st, vec2(perlinNoise(st + time), fbm(st + time)), p2 * infectionRate);` },
+                { name: 'grain_overlay', code: `color += vec3(gaussianNoise(gl_FragCoord.xy * p1 + seed)) * p2 * grainDensity;` },
+
+                // Efectos generativos avanzados
+                { name: 'raymarch_illusion', code: `float t = 0.0; for (int i=0; i<32; i++) { vec2 pos = st + vec2(sin(time), cos(time)) * t * rhymeDensity; float d = length(pos - 0.5) - 0.3 * sin(time * p1); if (d < 0.001) { color += vec3(1.0) * p2; break; } t += d; if (t > 10.0) break; }` },
+                { name: 'fluid_sim', code: `st += curlNoise(st * p1 + time * alliterationDensity) * p2 * fluidAmp;` },
+                { name: 'particle_burst', code: `float part = fbm(st * p1 + vec2(time, seed)); color += hsl2rgb(vec3(compHue + part, 1.0, 0.5)) * p2 * particleDensity;` },
+                { name: 'metaball_blend', code: `float mb = 0.0; mb += 1.0 / length(st - vec2(0.3 + seed)); mb += 1.0 / length(st - vec2(0.7 + rollingSeed)); if (mb > 1.0) color += vec3(mb) * p1 * p2;` },
+
+                // Nuevos para directivas y estética Sabotage.kim (order vs chaos, pixel shifts)
+                { name: 'chaotic_mod', code: `float x = seed; float r = 3.8 + sentiment * 0.2; for (int i=0; i<5; i++) { x = logistic(x, r); } st *= x + 1.0;` },
+                { name: 'henon_map', code: `vec2 hn = st; for (int i=0; i<3; i++) { hn = vec2(1.0 - 1.4 * hn.x * hn.x + 0.3 * hn.y, hn.x); } st += hn * p2 * chaosAmp;` },
+
+                // Nuevos módulos inspirados en Sabotage.kim: row shifts, saboteur in middle, patterns for order
+                { name: 'grid_pattern', code: `color += vec3(mod(st.x * p1, 1.0), mod(st.y * p2, 1.0), 0.5);` }, // Initial order: grid
+                { name: 'gradient_pattern', code: `color += vec3(st.x, st.y * sin(time * 0.1), (st.x + st.y) * 0.5);` }, // Gradient for order
+                { name: 'row_shift', code: `st.x += (mod(floor(st.y * p1), 2.0) == 0.0 ? sin(time * chaosAmp) : -cos(time * chaosAmp)) * p2; st = fract(st);` }, // Rows shift left/right alternating, chaosAmp controls speed
+                { name: 'sabotage_middle', code: `float dist = abs(st.x - 0.5); if (dist < p1) { st.y += (time * p2 * chaosAmp) * (1.0 - dist / p1); st = fract(st); }` }, // Saboteur: downward shift in middle, stronger in center
+
+                // Nuevos módulos para colores complementarios, primarios/secundarios y mezclas (abstracción poética)
+                { name: 'complementary_mix', code: `vec3 col1 = hsl2rgb(vec3(baseHue, 0.8 + metaphorDensity * 0.2, 0.5)); vec3 col2 = hsl2rgb(vec3(compHue, 0.8, 0.5)); color += mix(col1, col2, sin(st.x * p1 + time) * 0.5 + 0.5) * p2;` },
+                { name: 'triad_blend', code: `vec3 col1 = hsl2rgb(vec3(baseHue, 0.7, 0.6)); vec3 col2 = hsl2rgb(vec3(baseHue + 0.333, 0.7, 0.6)); vec3 col3 = hsl2rgb(vec3(baseHue + 0.666, 0.7, 0.6)); color += (col1 + col2 + col3) / 3.0 * p2 * sin(time * p1);` },
+                { name: 'analogous_shift', code: `float analog = baseHue + noise(st) * 0.1 * p2; color += hsl2rgb(vec3(analog, 0.9, 0.4)) * sin(st.y * p1 + time);` },
+                { name: 'primary_secondary_mix', code: `vec3 primary = hsl2rgb(vec3(baseHue * sentiment, 1.0, 0.5)); vec3 secondary = hsl2rgb(vec3(compHue * (1.0 - sentiment), 1.0, 0.5)); color = mix(primary, secondary, length(st - 0.5) * p1) * p2;` }
+            ];
+
+            // --- Shader Header Ampliado ---
+            const shaderHeader = `
+                precision mediump float;
+                uniform float time;
+                uniform vec2 resolution;
+                uniform vec2 mouse;
+                uniform float seed;
+                uniform float rollingSeed;
+                uniform float randomnessAmp;
+                uniform float entropyAmp;
+                uniform float sentiment;
+                uniform float glitchAmp;
+                uniform float infectionRate;
+                uniform float grainDensity;
+                uniform float fluidAmp;
+                uniform float particleDensity;
+                uniform float rhymeDensity;
+                uniform float alliterationDensity;
+                uniform float natureAmp;
+                uniform float abstractAmp;
+                uniform float chaosAmp;
+                uniform float rareTrigger;
+                uniform float ghostAmp;
+                uniform float startTime;
+                uniform float pastSeeds[8];
+                uniform float baseHue;
+                uniform float compHue;
+                uniform float metaphorDensity;
+                uniform float dataBendAmp;
+
+                // Noise functions...
+                float noise(vec2 p) {
+                    return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
+                }
+
+                float perlinNoise(vec2 p) {
+                    vec2 i = floor(p);
+                    vec2 f = fract(p);
+                    float a = noise(i);
+                    float b = noise(i + vec2(1.0, 0.0));
+                    float c = noise(i + vec2(0.0, 1.0));
+                    float d = noise(i + vec2(1.0, 1.0));
+                    vec2 u = f * f * (3.0 - 2.0 * f);
+                    return mix(a, b, u.x) + (c - a) * u.y * (1.0 - u.x) + (d - b) * u.x * u.y;
+                }
+
+                float fbm(vec2 p) {
+                    float amp = 0.5;
+                    float freq = 1.0;
+                    float val = 0.0;
+                    for (int i = 0; i < 4; i++) {
+                        val += amp * perlinNoise(p * freq);
+                        amp *= 0.5;
+                        freq *= 2.0 + randomnessAmp;
+                    }
+                    return val;
+                }
+
+                vec2 voronoi(vec2 p, float t) {
+                    vec2 id = floor(p);
+                    float minDist = 1e20;
+                    vec2 closest;
+                    for (float y = -1.0; y <= 1.0; y++) {
+                        for (float x = -1.0; x <= 1.0; x++) {
+                            vec2 offset = vec2(x, y);
+                            vec2 point = noise(id + offset + t) * vec2(0.5) + offset;
+                            float dist = length(p - (id + point));
+                            if (dist < minDist) {
+                                minDist = dist;
+                                closest = id + offset;
+                            }
+                        }
+                    }
+                    return vec2(minDist, noise(closest));
+                }
+
+                vec2 curlNoise(vec2 p) {
+                    float e = 0.001;
+                    float n1 = perlinNoise(p + vec2(e, 0.0));
+                    float n2 = perlinNoise(p - vec2(e, 0.0));
+                    float a = (n1 - n2) / (2.0 * e);
+                    n1 = perlinNoise(p + vec2(0.0, e));
+                    n2 = perlinNoise(p - vec2(0.0, e));
+                    float b = (n1 - n2) / (2.0 * e);
+                    return vec2(b * entropyAmp, -a * entropyAmp);
+                }
+
+                float gaussianNoise(vec2 p) {
+                    return sqrt(-2.0 * log(noise(p + time))) * cos(6.28 * noise(p + 0.5 + time));
+                }
+
+                float logistic(float x, float r) {
+                    return r * x * (1.0 - x);
+                }
+
+                vec3 hsl2rgb(vec3 c) {
+                    vec3 rgb = clamp(abs(mod(c.x*6.0+vec3(0.0,4.0,2.0),6.0)-3.0)-1.0, 0.0, 1.0);
+                    return c.z + c.y * (rgb-0.5)*(1.0-abs(2.0*c.z-1.0));
+                }
+            `;
+
+            const shaderFooter = `
+                // Reinterpretación poética con estética Sabotage: restore order at edges
+                vec2 original_st = gl_FragCoord.xy / resolution.xy; original_st.x *= resolution.x/resolution.y;
+                st = mix(st, original_st, smoothstep(0.3, 0.5, abs(st.x - 0.5)) * (1.0 - chaosAmp)); // Mix back to order at edges, modulated by chaos
+
+                if (natureAmp > 0.0) { st.y += sin(st.x * 10.0 + time) * 0.1 * natureAmp; }
+                if (abstractAmp > 0.0) { color += fbm(st + time) * 0.2 * abstractAmp; }
+                if (sentiment < 0.0) { color = 1.0 - color; }
+
+                float memoryInf = 0.0;
+                for (int i = 0; i < 8; i++) {
+                    memoryInf += pastSeeds[i] * (1.0 - float(i)/8.0) * ghostAmp;
+                }
+                color += hsl2rgb(vec3(baseHue + memoryInf, 0.6, 0.5)) * 0.1;
+
+                if (rareTrigger > 0.0) { color = 1.0 - color; }
+
+                float bloom = exp(-(time - startTime)); color *= 1.0 + bloom * 0.5;
+
+                st += (mouse - 0.5) * 0.1 * fluidAmp;
+
+                color = clamp(color, 0.0, 1.0);
+                color += hsl2rgb(vec3(compHue + seed + sentiment * 0.5, 0.6 + randomnessAmp * 0.2, st.y * 0.5 + 0.2 + infectionRate * 0.3));
+                color = mix(color, color.gbr, glitchAmp * sin(time) * 0.5);
+                gl_FragColor = vec4(fract(color), 1.0);
+            `;
+
+            // --- Hashing ---
+            function wordHash(word) {
+                let hash = 0;
+                for (let i = 0; i < word.length; i++) {
+                    hash = (hash << 5) - hash + word.charCodeAt(i);
+                    hash |= 0;
+                }
+                return Math.abs(hash);
+            }
+
+            // --- Análisis Dramáticamente Mejorado del Poema con Nuevas Capas ---
+            const MAX_MODULES = 12; // Aumentado para más capas de creación
+
+            const positiveWords = ['luz', 'amor', 'feliz', 'vida', 'alegria', 'bello', 'joy', 'happy', 'love', 'poesia', 'armonia', 'belleza'];
+            const negativeWords = ['oscuro', 'dolor', 'triste', 'muerte', 'eco', 'rojo', 'sad', 'hate', 'anger', 'caos', 'destruccion', 'miedo'];
+            const natureWords = ['universo', 'fractal', 'luz', 'eco', 'gira', 'ocean', 'sea', 'wave', 'tree', 'montana', 'rio', 'estrellas'];
+            const abstractWords = ['sueño', 'eco', 'gira', 'lento', 'dream', 'abstract', 'idea', 'metafora', 'simbolo', 'eterno', 'infinito'];
+
+            function analyzePoem(text) {
+                const allWords = text.toLowerCase().split(/\s+/).filter(Boolean);
+                const wordFreq = allWords.reduce((acc, w) => { acc[w] = (acc[w] || 0) + 1; return acc; }, {});
+                const uniqueWords = [...new Set(allWords)];
+                const activeWords = uniqueWords.slice(-MAX_MODULES);
+
+                const textSeed = (wordHash(text) % 1000) / 1000.0;
+                const rollingText = text.slice(-64);
+                const rollingSeed = (wordHash(rollingText) % 1000) / 1000.0;
+
+                const syllableAvg = allWords.reduce((sum, w) => sum + syllableCount(w), 0) / Math.max(1, allWords.length);
+                const averageDelta = keyIntervals.reduce((a, b) => a + b, 0) / Math.max(1, keyIntervals.length) || 100;
+                const entropyAmp = 1.0 / (averageDelta / 100 + 1) + insertionCount * 0.1;
+                const randomnessAmp = syllableAvg / 5.0 + entropyAmp * 0.5;
+
+                let sentiment = 0.0;
+                allWords.forEach(w => {
+                    if (positiveWords.includes(w)) sentiment += 0.1;
+                    if (negativeWords.includes(w)) sentiment -= 0.1;
+                });
+                sentiment = Math.max(-1.0, Math.min(1.0, sentiment));
+
+                const repeatCount = Object.values(wordFreq).reduce((sum, f) => sum + (f > 1 ? f - 1 : 0), 0);
+                const punctuationCount = (text.match(/[.,!?;]/g) || []).length;
+                const glitchAmp = (repeatCount + punctuationCount) / 10.0 + deletionCount * 0.2;
+
+                const lines = text.split('\n').filter(Boolean);
+                const avgLineLength = lines.reduce((sum, l) => sum + l.length, 0) / Math.max(1, lines.length);
+                const infectionRate = avgLineLength / 50.0;
+                const grainDensity = avgLineLength / 100.0 + 0.1;
+
+                const natureAmp = allWords.filter(w => natureWords.includes(w)).length / allWords.length;
+                const abstractAmp = allWords.filter(w => abstractWords.includes(w)).length / allWords.length;
+                const fluidAmp = natureAmp + randomnessAmp * 0.5;
+                const particleDensity = abstractAmp + entropyAmp * 0.5;
+
+                let rhymeCount = 0;
+                let alliterationCount = 0;
+                for (let i = 1; i < allWords.length; i++) {
+                    if (isRhyme(allWords[i-1], allWords[i])) rhymeCount++;
+                    if (isAlliteration(allWords[i-1], allWords[i])) alliterationCount++;
+                }
+                const rhymeDensity = rhymeCount / Math.max(1, allWords.length - 1);
+                const alliterationDensity = alliterationCount / Math.max(1, allWords.length - 1);
+
+                const chaosAmp = Math.abs(sentiment) + (syllableAvg - 2.0) * 0.1 + repeatCount * 0.05; // Increased chaos with repeats for sabotage aesthetic
+
+                const rareTrigger = (wordHash(text) % 100 < 2) ? 1.0 : 0.0;
+
+                const ghostAmp = deletionCount / 10.0;
+
+                // Nuevas métricas para abstracción poética y colores
+                const metaphorDensity = detectMetaphorDensity(allWords);
+                const baseHue = computeHueFromVowels(allWords);
+                const compHue = (baseHue + 0.5) % 1.0;
+
+                // Profundización en glitch data bending: amp basado en pairings letra-número
+                let dataBendAmp = 0.0;
+                allWords.forEach(w => {
+                    dataBendAmp += letterNumberPairing(w) * 0.1;
+                });
+                dataBendAmp = Math.min(1.0, dataBendAmp);
+
+                return {
+                    activeWords,
+                    textSeed,
+                    rollingSeed,
+                    randomnessAmp,
+                    entropyAmp,
+                    sentiment,
+                    glitchAmp,
+                    infectionRate,
+                    grainDensity,
+                    fluidAmp,
+                    particleDensity,
+                    rhymeDensity,
+                    alliterationDensity,
+                    natureAmp,
+                    abstractAmp,
+                    chaosAmp,
+                    rareTrigger,
+                    ghostAmp,
+                    baseHue,
+                    compHue,
+                    metaphorDensity,
+                    dataBendAmp
+                };
+            }
+
+            // --- Constructor de Shader ---
+            function rebuildShader(text) {
+                const analysis = analyzePoem(text);
+                pastSeeds.push(analysis.textSeed);
+                if (pastSeeds.length > 8) pastSeeds.shift();
+                rebuildTime = regl.now();
+
+                let mainShaderBody = 'vec2 st = gl_FragCoord.xy / resolution.xy; st.x *= resolution.x/resolution.y;\n';
+                mainShaderBody += 'vec3 color = vec3(0.0);\n';
+                mainShaderBody += `float seed = ${analysis.textSeed.toFixed(4)};\n`;
+                mainShaderBody += `float rollingSeed = ${analysis.rollingSeed.toFixed(4)};\n`;
+                mainShaderBody += `float randomnessAmp = ${analysis.randomnessAmp.toFixed(4)};\n`;
+                mainShaderBody += `float entropyAmp = ${analysis.entropyAmp.toFixed(4)};\n`;
+                mainShaderBody += `float sentiment = ${analysis.sentiment.toFixed(4)};\n`;
+                mainShaderBody += `float glitchAmp = ${analysis.glitchAmp.toFixed(4)};\n`;
+                mainShaderBody += `float infectionRate = ${analysis.infectionRate.toFixed(4)};\n`;
+                mainShaderBody += `float grainDensity = ${analysis.grainDensity.toFixed(4)};\n`;
+                mainShaderBody += `float fluidAmp = ${analysis.fluidAmp.toFixed(4)};\n`;
+                mainShaderBody += `float particleDensity = ${analysis.particleDensity.toFixed(4)};\n`;
+                mainShaderBody += `float rhymeDensity = ${analysis.rhymeDensity.toFixed(4)};\n`;
+                mainShaderBody += `float alliterationDensity = ${analysis.alliterationDensity.toFixed(4)};\n`;
+                mainShaderBody += `float natureAmp = ${analysis.natureAmp.toFixed(4)};\n`;
+                mainShaderBody += `float abstractAmp = ${analysis.abstractAmp.toFixed(4)};\n`;
+                mainShaderBody += `float chaosAmp = ${analysis.chaosAmp.toFixed(4)};\n`;
+                mainShaderBody += `float rareTrigger = ${analysis.rareTrigger.toFixed(4)};\n`;
+                mainShaderBody += `float ghostAmp = ${analysis.ghostAmp.toFixed(4)};\n`;
+                mainShaderBody += `float baseHue = ${analysis.baseHue.toFixed(4)};\n`;
+                mainShaderBody += `float compHue = ${analysis.compHue.toFixed(4)};\n`;
+                mainShaderBody += `float metaphorDensity = ${analysis.metaphorDensity.toFixed(4)};\n`;
+                mainShaderBody += `float dataBendAmp = ${analysis.dataBendAmp.toFixed(4)};\n`;
+
+                analysis.activeWords.forEach((word, index) => {
+                    const hash = wordHash(word);
+                    const numberInWord = parseFloat(word.match(/[\d\.]+/)) || 1.0;
+                    const pairingScale = letterNumberPairing(word);
+
+                    let moduleIndex = (hash + index) % visualModules.length;
+                    // Preferir módulos glitch/data bending si hay pairing letra-número
+                    if (pairingScale > 1.0) {
+                        moduleIndex = (hash % 7) + 14; // Offset a glitch layers (índices aprox 14-20)
+                    }
+                    const selectedModule = visualModules[moduleIndex];
+
+                    let p1 = ((word.charCodeAt(0) % 32) / 32.0 * 15.0 + 1.0) * (1.0 + analysis.sentiment + analysis.chaosAmp) * pairingScale;
+                    let p2 = ((word.charCodeAt(word.length - 1) % 32) / 32.0 * 1.0) * (1.0 + analysis.randomnessAmp + analysis.entropyAmp) * pairingScale;
+                    if (!isNaN(numberInWord)) p1 *= numberInWord;
+
+                    let moduleCode = selectedModule.code
+                        .replace(/p1/g, p1.toFixed(4))
+                        .replace(/p2/g, p2.toFixed(4));
+
+                    const prob = 0.5 + analysis.rhymeDensity * 0.3 + analysis.metaphorDensity * 0.2;
+                    mainShaderBody += `if (noise(vec2(${hash.toFixed(0)}, time)) > ${prob.toFixed(4)}) {\n`;
+                    mainShaderBody += `// ${word} -> ${selectedModule.name} (reinterpretado con sentiment ${analysis.sentiment.toFixed(2)}, chaos ${analysis.chaosAmp.toFixed(2)} for Sabotage aesthetic, hue ${analysis.baseHue.toFixed(2)})\n`;
+                    mainShaderBody += moduleCode + '\n';
+                    mainShaderBody += '}\n';
+                });
+
+                const fullFragmentShader = shaderHeader + 'void main() {\n' + mainShaderBody + shaderFooter + '\n}';
+
+                try {
+                    currentDrawCommand = regl({
+                        frag: fullFragmentShader,
+                        vert: `precision mediump float; attribute vec2 position; void main() { gl_Position = vec4(position, 0, 1); }`,
+                        attributes: { position: [[-1, -1], [1, -1], [-1, 1], [1, 1], [-1, 1], [1, -1]] },
+                        uniforms: {
+                            time: regl.prop('time'),
+                            resolution: ({ viewportWidth, viewportHeight }) => [viewportWidth, viewportHeight],
+                            mouse: () => mouse,
+                            seed: analysis.textSeed,
+                            rollingSeed: analysis.rollingSeed,
+                            randomnessAmp: analysis.randomnessAmp,
+                            entropyAmp: analysis.entropyAmp,
+                            sentiment: analysis.sentiment,
+                            glitchAmp: analysis.glitchAmp,
+                            infectionRate: analysis.infectionRate,
+                            grainDensity: analysis.grainDensity,
+                            fluidAmp: analysis.fluidAmp,
+                            particleDensity: analysis.particleDensity,
+                            rhymeDensity: analysis.rhymeDensity,
+                            alliterationDensity: analysis.alliterationDensity,
+                            natureAmp: analysis.natureAmp,
+                            abstractAmp: analysis.abstractAmp,
+                            chaosAmp: analysis.chaosAmp,
+                            rareTrigger: analysis.rareTrigger,
+                            ghostAmp: analysis.ghostAmp,
+                            startTime: rebuildTime,
+                            pastSeeds: pastSeeds.map(s => s || 0.0),
+                            baseHue: analysis.baseHue,
+                            compHue: analysis.compHue,
+                            metaphorDensity: analysis.metaphorDensity,
+                            dataBendAmp: analysis.dataBendAmp
+                        },
+                        count: 6,
+                    });
+                } catch (e) {
+                    console.error("Error al compilar el shader:", e);
+                }
+            }
+
+            // --- Bucle de Renderizado ---
+            regl.frame((context) => {
+                regl.clear({ color: [0, 0, 0, 1] });
+                if (currentDrawCommand) {
+                    currentDrawCommand({ time: context.time });
+                }
+            });
+
+            // --- Event Listeners para Dynamics ---
+            poemInput.addEventListener('keydown', (e) => {
+                const now = Date.now();
+                const delta = now - lastKeyTime;
+                lastKeyTime = now;
+                keyIntervals.push(delta);
+                if (keyIntervals.length > 20) keyIntervals.shift();
+            });
+
+            let debounceTimeout;
+            poemInput.addEventListener('input', (e) => {
+                const newText = e.target.value;
+                if (newText.length > oldText.length) insertionCount += (newText.length - oldText.length) / 10.0;
+                else if (newText.length < oldText.length) deletionCount += (oldText.length - newText.length) / 10.0;
+                oldText = newText;
+                clearTimeout(debounceTimeout);
+                debounceTimeout = setTimeout(() => {
+                    rebuildShader(newText);
+                    insertionCount *= 0.8; deletionCount *= 0.8;
+                }, 150);
+            });
+
+            // Iniciar con un shader vacío o básico para no distraer visualmente
+            rebuildShader("");
+        });
+    </script>
+</body>
+</html>
